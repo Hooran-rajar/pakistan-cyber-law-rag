@@ -446,7 +446,7 @@ language = st.sidebar.selectbox(
 
 model_name = st.sidebar.text_input(
     "Groq Model",
-    value="llama-3.3-70b-versatile",
+    value="openai/gpt-oss-120b",
     help="Enter an active model ID from Groq."
 )
 
