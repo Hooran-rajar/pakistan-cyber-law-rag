@@ -4,6 +4,12 @@ import re
 import hashlib
 import tempfile
 
+# Limit CPU threads to reduce resource usage on Streamlit Cloud.
+os.environ["OMP_NUM_THREADS"] = "1"
+os.environ["MKL_NUM_THREADS"] = "1"
+os.environ["OPENBLAS_NUM_THREADS"] = "1"
+os.environ["TOKENIZERS_PARALLELISM"] = "false"
+
 import streamlit as st
 import fitz
 import faiss
@@ -25,6 +31,10 @@ st.set_page_config(
 )
 
 DRIVE_FILE_ID = "1iseg7L2rFVcd3W8IKhIRz3alNv9Yf_vX"
+
+# Construct a direct download URL using the file ID.
+DOWNLOAD_URL = f"https://drive.google.com/uc?id={DRIVE_FILE_ID}"
+
 EMBEDDING_MODEL = "sentence-transformers/all-MiniLM-L6-v2"
 
 st.title("⚖️ Pakistan Cyber Law Assistant")
@@ -35,30 +45,31 @@ st.caption(
 
 
 # ==========================================
-# 2. PDF DOWNLOAD FROM GOOGLE DRIVE
+# 2. DOWNLOAD PDF FROM GOOGLE DRIVE
 # ==========================================
 
-@st.cache_data(show_spinner=False)
+@st.cache_data(show_spinner=False, max_entries=2)
 def download_pdf():
 
     with tempfile.NamedTemporaryFile(
         suffix=".pdf",
         delete=False
     ) as temp_file:
-
         pdf_path = temp_file.name
 
     try:
-
+        # No fuzzy/fuzz argument is needed.
         result = gdown.download(
-            id=DRIVE_FILE_ID,
+            url=DOWNLOAD_URL,
             output=pdf_path,
-            quiet=True,
-            fuzzy=True
+            quiet=True
         )
 
         if not result or not os.path.exists(pdf_path):
-            raise ValueError("Google Drive PDF download failed.")
+            raise ValueError(
+                "Google Drive PDF download failed. "
+                "Check the sharing permissions."
+            )
 
         with open(pdf_path, "rb") as file:
             pdf_bytes = file.read()
@@ -66,19 +77,34 @@ def download_pdf():
         if not pdf_bytes.startswith(b"%PDF"):
             raise ValueError(
                 "Downloaded file is not a valid PDF. "
-                "Check Google Drive sharing permissions."
+                "Make sure the Google Drive file is shared "
+                "with Anyone with the link."
             )
 
         return pdf_bytes
 
     finally:
-
         if os.path.exists(pdf_path):
             os.remove(pdf_path)
 
 
 # ==========================================
-# 3. PDF TEXT EXTRACTION
+# 3. LOAD EMBEDDING MODEL
+# ==========================================
+
+@st.cache_resource(show_spinner=False)
+def load_embedding_model():
+
+    model = SentenceTransformer(
+        EMBEDDING_MODEL,
+        device="cpu"
+    )
+
+    return model
+
+
+# ==========================================
+# 4. PDF TEXT EXTRACTION
 # ==========================================
 
 def extract_pdf_text(pdf_bytes):
@@ -101,7 +127,6 @@ def extract_pdf_text(pdf_bytes):
             ).strip()
 
             if text:
-
                 pages.append({
                     "page": page_number + 1,
                     "text": text
@@ -117,7 +142,7 @@ def extract_pdf_text(pdf_bytes):
 
 
 # ==========================================
-# 4. TEXT CHUNKING
+# 5. TEXT CHUNKING
 # ==========================================
 
 def create_chunks(
@@ -125,6 +150,12 @@ def create_chunks(
     chunk_size=180,
     overlap=30
 ):
+
+    if chunk_size <= 0 or overlap < 0 or overlap >= chunk_size:
+        raise ValueError(
+            "Invalid chunk settings. Overlap must be "
+            "smaller than chunk size."
+        )
 
     chunks = []
 
@@ -143,7 +174,6 @@ def create_chunks(
             )
 
             if chunk_text.strip():
-
                 chunks.append({
                     "text": chunk_text,
                     "page": page["page"]
@@ -158,37 +188,37 @@ def create_chunks(
 
 
 # ==========================================
-# 5. BUILD FAISS VECTOR DATABASE
+# 6. BUILD FAISS VECTOR DATABASE
 # ==========================================
 
-@st.cache_resource(show_spinner=False)
+@st.cache_resource(show_spinner=False, max_entries=2)
 def build_vector_database(pdf_bytes):
 
-    # Load embedding model locally
-    embedding_model = SentenceTransformer(
-        EMBEDDING_MODEL,
-        device="cpu"
-    )
+    # Load the cached embedding model.
+    embedding_model = load_embedding_model()
 
-    # Extract PDF content
+    # Extract PDF content.
     pages = extract_pdf_text(pdf_bytes)
 
-    # Divide text into chunks
+    # Divide document into chunks.
     chunks = create_chunks(pages)
 
     if not chunks:
-        raise ValueError("No text chunks were generated.")
+        raise ValueError(
+            "No text chunks were generated from the PDF."
+        )
 
     texts = [
         chunk["text"]
         for chunk in chunks
     ]
 
-    # Generate embeddings
+    # Generate embeddings in smaller batches.
     embeddings = embedding_model.encode(
         texts,
         convert_to_numpy=True,
         normalize_embeddings=True,
+        batch_size=8,
         show_progress_bar=False
     )
 
@@ -197,7 +227,7 @@ def build_vector_database(pdf_bytes):
         dtype=np.float32
     )
 
-    # Create FAISS index
+    # Create FAISS index.
     dimension = embeddings.shape[1]
 
     index = faiss.IndexFlatIP(dimension)
@@ -213,7 +243,7 @@ def build_vector_database(pdf_bytes):
 
 
 # ==========================================
-# 6. RETRIEVE RELEVANT LEGAL INFORMATION
+# 7. RETRIEVE RELEVANT LEGAL INFORMATION
 # ==========================================
 
 def retrieve_context(
@@ -243,10 +273,7 @@ def retrieve_context(
 
     results = []
 
-    for score, idx in zip(
-        scores[0],
-        indices[0]
-    ):
+    for score, idx in zip(scores[0], indices[0]):
 
         if idx == -1:
             continue
@@ -264,7 +291,7 @@ def retrieve_context(
 
 
 # ==========================================
-# 7. GROQ API CONFIGURATION
+# 8. GROQ API CONFIGURATION
 # ==========================================
 
 def get_groq_api_key():
@@ -298,8 +325,7 @@ def generate_answer(
     if not api_key:
         raise ValueError(
             "Groq API key is missing. "
-            "Add GROQ_API_KEY to Streamlit Secrets "
-            "or your environment variables."
+            "Add GROQ_API_KEY to Streamlit Secrets."
         )
 
     client = Groq(api_key=api_key)
@@ -328,7 +354,7 @@ IMPORTANT RULES:
 8. Do not pretend to be a lawyer or court.
 9. Do not treat general explanations as legal advice.
 10. If the document is outdated or incomplete,
-    explain that the user should verify the current law.
+    explain that the user should verify current law.
 
 RESPONSE SETTINGS:
 
@@ -341,8 +367,7 @@ CITATIONS:
 Mention the relevant section number only if it
 appears in the supplied context.
 
-Include the supplied PDF page number in your answer
-when possible.
+Include the supplied PDF page number when possible.
 
 RETRIEVED LEGAL CONTEXT:
 
@@ -359,6 +384,12 @@ If the context does not support an answer,
 say that the information was not found.
 """
 
+    token_limits = {
+        "Short": 350,
+        "Medium": 650,
+        "Detailed": 1000
+    }
+
     response = client.chat.completions.create(
         model=model_name,
         messages=[
@@ -372,18 +403,14 @@ say that the information was not found.
             }
         ],
         temperature=temperature,
-        max_tokens={
-            "Short": 350,
-            "Medium": 650,
-            "Detailed": 1000
-        }[response_size]
+        max_tokens=token_limits[response_size]
     )
 
     return response.choices[0].message.content
 
 
 # ==========================================
-# 8. SIDEBAR SETTINGS
+# 9. SIDEBAR SETTINGS
 # ==========================================
 
 st.sidebar.header("⚙️ Assistant Settings")
@@ -460,12 +487,11 @@ st.sidebar.caption(
 
 
 # ==========================================
-# 9. LOAD PDF AND CREATE EMBEDDINGS
+# 10. LOAD PDF AND CREATE KNOWLEDGE BASE
 # ==========================================
 
 st.subheader("📚 Legal Knowledge Base")
 
-# Optional PDF upload override
 uploaded_pdf = st.file_uploader(
     "Upload a different cyber law PDF (optional)",
     type=["pdf"]
@@ -476,6 +502,11 @@ try:
     if uploaded_pdf is not None:
 
         pdf_bytes = uploaded_pdf.getvalue()
+
+        if not pdf_bytes.startswith(b"%PDF"):
+            raise ValueError(
+                "The uploaded file is not a valid PDF."
+            )
 
     else:
 
@@ -499,51 +530,79 @@ try:
             total_pages
         ) = build_vector_database(pdf_bytes)
 
-    st.success("Cyber law knowledge base is ready!")
+    st.success(
+        "Cyber law knowledge base is ready!"
+    )
 
     col1, col2, col3 = st.columns(3)
 
-    col1.metric("PDF Pages", total_pages)
+    col1.metric(
+        "PDF Pages",
+        total_pages
+    )
 
-    col2.metric("Text Chunks", len(chunks))
+    col2.metric(
+        "Text Chunks",
+        len(chunks)
+    )
 
-    col3.metric("FAISS Vectors", faiss_index.ntotal)
+    col3.metric(
+        "FAISS Vectors",
+        faiss_index.ntotal
+    )
 
     with st.expander("Knowledge Base Information"):
 
-        st.write("Embedding model:", EMBEDDING_MODEL)
+        st.write(
+            "Embedding model:",
+            EMBEDDING_MODEL
+        )
 
-        st.write("Vector database: FAISS")
+        st.write(
+            "Vector database:",
+            "FAISS"
+        )
 
-        st.write("Distance metric: Cosine similarity")
+        st.write(
+            "Distance metric:",
+            "Cosine similarity"
+        )
 
-        st.write("PDF SHA256:", pdf_hash[:16] + "...")
+        st.write(
+            "PDF SHA256:",
+            pdf_hash[:16] + "..."
+        )
 
 except Exception as error:
 
-    st.error(f"Knowledge base error: {error}")
+    st.error(
+        f"Knowledge base error: {error}"
+    )
+
+    st.info(
+        "Check the Google Drive sharing permissions "
+        "and Streamlit Cloud logs for more details."
+    )
 
     st.stop()
 
 
 # ==========================================
-# 10. CHAT HISTORY
+# 11. CHAT HISTORY
 # ==========================================
 
 if "messages" not in st.session_state:
-
     st.session_state.messages = []
 
 
 for message in st.session_state.messages:
 
     with st.chat_message(message["role"]):
-
         st.markdown(message["content"])
 
 
 # ==========================================
-# 11. USER QUESTION AND RAG WORKFLOW
+# 12. USER QUESTION AND RAG WORKFLOW
 # ==========================================
 
 question = st.chat_input(
@@ -564,7 +623,7 @@ if question:
 
         try:
 
-            # Step 1: Retrieve relevant chunks
+            # Step 1: Retrieve relevant chunks.
             with st.spinner(
                 "Searching relevant legal provisions..."
             ):
@@ -589,7 +648,7 @@ if question:
 
             else:
 
-                # Step 2: Prepare context
+                # Step 2: Prepare retrieved context.
                 context = "\n\n".join(
                     [
                         f"PDF Page {item['page']}:\n"
@@ -598,7 +657,7 @@ if question:
                     ]
                 )
 
-                # Step 3: Generate answer using Groq
+                # Step 3: Generate answer using Groq.
                 with st.spinner(
                     "Generating your legal explanation..."
                 ):
@@ -615,7 +674,7 @@ if question:
 
             st.markdown(answer)
 
-            # Step 4: Display retrieved sources
+            # Step 4: Display retrieved sources.
             if show_sources and results:
 
                 with st.expander(
@@ -654,7 +713,7 @@ if question:
 
 
 # ==========================================
-# 12. CHAT MANAGEMENT
+# 13. CHAT MANAGEMENT
 # ==========================================
 
 st.sidebar.divider()
@@ -670,7 +729,7 @@ if st.sidebar.button(
 
 
 # ==========================================
-# 13. LEGAL DISCLAIMER
+# 14. LEGAL DISCLAIMER
 # ==========================================
 
 st.divider()
